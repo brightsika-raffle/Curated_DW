@@ -3179,7 +3179,10 @@ fresh AS (
     DATE_DIFF(CURRENT_DATE('Europe/London'), (SELECT MAX(created_date)  FROM `rh-ga4-491819.rh_curated_Bright_Test.fact_subscriptions`), DAY) AS sub_days,
     DATE_DIFF(CURRENT_DATE('Europe/London'), (SELECT MAX(spend_date) FROM `rh-ga4-491819.rh_curated_Bright_Test.fact_marketing_spend_daily` WHERE ad_platform = 'google'), DAY) AS g_days,
     DATE_DIFF(CURRENT_DATE('Europe/London'), (SELECT MAX(spend_date) FROM `rh-ga4-491819.rh_curated_Bright_Test.fact_marketing_spend_daily` WHERE ad_platform = 'meta'),   DAY) AS m_days,
-    DATE_DIFF(CURRENT_DATE('Europe/London'), (SELECT MAX(spend_date) FROM `rh-ga4-491819.rh_curated_Bright_Test.stg_meta_segment_daily`), DAY) AS meta_segment_days
+    DATE_DIFF(CURRENT_DATE('Europe/London'), (SELECT MAX(spend_date) FROM `rh-ga4-491819.rh_curated_Bright_Test.stg_meta_segment_daily`), DAY) AS meta_segment_days,
+    (SELECT COUNT(*) FROM `rh-ga4-491819.rh_curated_Bright_Test.stg_meta_ads_daily_ad` WHERE date = DATE_SUB(CURRENT_DATE('Europe/London'), INTERVAL 1 DAY)) AS yday_meta_ad_rows,
+    (SELECT COUNT(*) FROM `rh-ga4-491819.rh_curated_Bright_Test.stg_meta_ads_daily` WHERE spend_date = DATE_SUB(CURRENT_DATE('Europe/London'), INTERVAL 1 DAY)) AS yday_meta_camp_rows,
+    (SELECT COUNT(*) FROM `rh-ga4-491819.rh_curated_Bright_Test.fact_klaviyo_event` WHERE event_date = DATE_SUB(CURRENT_DATE('Europe/London'), INTERVAL 1 DAY)) AS yday_klaviyo_rows
 ),
 spend_vat AS (
   SELECT
@@ -3709,6 +3712,9 @@ UNION ALL SELECT v_run_ts, DATE(v_run_ts), 'fresh_subscriptions','WARN', IF(sub_
 UNION ALL SELECT v_run_ts, DATE(v_run_ts), 'fresh_google_spend', 'HARD', IF(g_days   <= 2, 'PASS', 'FAIL'), 2, g_days,   'Days since latest Google spend day' FROM fresh
 UNION ALL SELECT v_run_ts, DATE(v_run_ts), 'fresh_meta_spend',   'WARN', IF(m_days   <= 3, 'PASS', 'WARN'), 3, m_days,   'Days since latest Meta spend day (manual upload)' FROM fresh
 UNION ALL SELECT v_run_ts, DATE(v_run_ts), 'fresh_meta_segment', 'HARD', IF(meta_segment_days <= 2, 'PASS', 'FAIL'), 2, meta_segment_days, 'Days since latest Meta segment spend day in stg_meta_segment_daily (limit 2)' FROM fresh
+UNION ALL SELECT v_run_ts, DATE(v_run_ts), 'fresh_meta_ads_daily_ad', 'HARD', IF(yday_meta_ad_rows > 0, 'PASS', 'FAIL'), 1, yday_meta_ad_rows, 'Yesterday rows in stg_meta_ads_daily_ad (>0)' FROM fresh
+UNION ALL SELECT v_run_ts, DATE(v_run_ts), 'fresh_meta_ads_daily',    'HARD', IF(yday_meta_camp_rows > 0, 'PASS', 'FAIL'), 1, yday_meta_camp_rows, 'Yesterday rows in stg_meta_ads_daily (>0)' FROM fresh
+UNION ALL SELECT v_run_ts, DATE(v_run_ts), 'fresh_fact_klaviyo_event', 'HARD', IF(yday_klaviyo_rows > 0, 'PASS', 'FAIL'), 1, yday_klaviyo_rows, 'Yesterday rows in fact_klaviyo_event (>0)' FROM fresh
 UNION ALL SELECT v_run_ts, DATE(v_run_ts), 'vat_columns_consistent', 'HARD', IF(inconsistent_vat_rows = 0, 'PASS', 'FAIL'), 0, inconsistent_vat_rows, 'Every row has spend_inc_vat_gbp = ROUND(spend_ex_vat_gbp * 1.2, 2)' FROM spend_vat
 UNION ALL SELECT v_run_ts, DATE(v_run_ts), 'spend_parity_unchanged', 'HARD', IF(sum_ex_vat = sum_orig_gbp, 'PASS', 'FAIL'), sum_orig_gbp, sum_ex_vat, 'SUM(spend_ex_vat_gbp) = SUM(spend_gbp)' FROM spend_vat
 UNION ALL SELECT v_run_ts, DATE(v_run_ts), 'meta_funnel_classified', 'WARN', IF(meta_unknown_pct = 0, 'PASS', 'WARN'), 0, meta_unknown_pct, 'Share of Meta spend in Unknown from 2026-09-01 onwards, %' FROM spend_vat
