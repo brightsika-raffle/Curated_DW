@@ -2207,12 +2207,21 @@ SELECT
   d.google_to,
   d.bing_to,
   d.affiliates_to,
+  -- Feeds deliberately out of scope for stale_feeds: ['bing', 'affiliates']
+  -- (bing_to not yet ingested; affiliates_to is a monthly/manual upload).
   ARRAY(
-    SELECT feed FROM UNNEST([
-      STRUCT('Meta' AS feed, d.meta_to AS feed_date),
-      STRUCT('Google' AS feed, d.google_to AS feed_date)
+    SELECT CONCAT(
+      feed, ': ',
+      CAST(DATE_DIFF(DATE_SUB(CURRENT_DATE('Europe/London'), INTERVAL 1 DAY), feed_date, DAY) AS STRING),
+      'd behind yesterday (latest ', CAST(feed_date AS STRING), ')'
+    )
+    FROM UNNEST([
+      STRUCT('wh' AS feed, d.wh_to AS feed_date),
+      STRUCT('meta' AS feed, d.meta_to AS feed_date),
+      STRUCT('google' AS feed, d.google_to AS feed_date)
     ])
-    WHERE feed_date IS NOT NULL AND DATE_DIFF(CURRENT_DATE('Europe/London'), feed_date, DAY) > 2
+    WHERE feed NOT IN ('bing', 'affiliates')
+      AND (feed_date IS NULL OR DATE_DIFF(DATE_SUB(CURRENT_DATE('Europe/London'), INTERVAL 1 DAY), feed_date, DAY) > 1)
   ) AS stale_feeds,
   p99.p99_v3,
   DATE '2026-09-01' AS report_start,
@@ -3973,8 +3982,8 @@ base_reports AS (
     ARRAY_LENGTH(stale_feeds) > 0 AS has_caveat,
     IF(
       ARRAY_LENGTH(stale_feeds) > 0,
-      CONCAT('Feed warning: ', ARRAY_TO_STRING(stale_feeds, ', '), ' spend feed >2 days behind build date'),
-      'Platform feeds up to date'
+      CONCAT('Feed warning: ', ARRAY_TO_STRING(stale_feeds, '; ')),
+      'Platform & warehouse feeds up to date'
     ) AS caveat_reason
   FROM `rh-ga4-491819.rh_curated_Bright_Test.rpt_paid_media_entity_status`
 
