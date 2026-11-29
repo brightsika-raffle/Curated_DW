@@ -28,8 +28,8 @@ HISTORY_BQ_TABLE = "rh-ga4-491819.rh_curated_Bright_Test.stg_meta_ads_daily_hist
 REACH_BQ_TABLE = "rh-ga4-491819.rh_curated_Bright_Test.stg_meta_campaign_reach"
 BREAKDOWN_BQ_TABLE = "rh-ga4-491819.rh_curated_Bright_Test.stg_meta_breakdown_daily"
 SEGMENT_BQ_TABLE = "rh-ga4-491819.rh_curated_Bright_Test.stg_meta_segment_daily"
-AD_BQ_TABLE = "rh-ga4-491819.rh_curated_Bright_Test.stg_meta_ads_daily_ad"
-AD_STAGE_TABLE = "rh-ga4-491819.rh_curated_Bright_Test._stage_stg_meta_ads_daily_ad"
+AD_BQ_TABLE = os.environ.get("META_AD_BQ_TABLE", "rh-ga4-491819.rh_curated_Bright_Test.stg_meta_ads_daily_ad")
+AD_STAGE_TABLE = os.environ.get("META_AD_STAGE_TABLE", "rh-ga4-491819.rh_curated_Bright_Test._stage_stg_meta_ads_daily_ad")
 SECRET_ID = "meta-access-token"
 GCP_PROJECT = "rh-ga4-491819"
 
