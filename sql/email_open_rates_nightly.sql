@@ -8,6 +8,7 @@ DECLARE rebuild_from DATE DEFAULT DATE_SUB(CURRENT_DATE('Europe/London'), INTERV
 ASSERT (
   SELECT COUNTIF(
     house_close_date NOT IN (
+      DATE '2027-01-31',
       DATE '2027-03-31',
       DATE '2027-06-30',
       DATE '2027-09-30',
