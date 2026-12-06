@@ -975,7 +975,7 @@ CLUSTER BY user_id
 OPTIONS (description = 'GA4 BoughtTickets events de-duplicated to one row per user_pseudo_id per event_date. Reloads trailing 3 days nightly.');
 
 DELETE FROM `rh-ga4-491819.rh_curated_Bright_Test.fact_ga4_purchases`
-WHERE event_date BETWEEN DATE_SUB(CURRENT_DATE('Europe/London'), INTERVAL 3 DAY)
+WHERE event_date BETWEEN DATE_SUB(CURRENT_DATE('Europe/London'), INTERVAL 7 DAY)
                      AND DATE_SUB(CURRENT_DATE('Europe/London'), INTERVAL 1 DAY);
 
 INSERT INTO `rh-ga4-491819.rh_curated_Bright_Test.fact_ga4_purchases`
@@ -998,7 +998,7 @@ WITH raw AS (
     COUNT(*) OVER(PARTITION BY event_date, user_pseudo_id) AS bt_events_that_day,
     MAX(user_id) OVER(PARTITION BY event_date, user_pseudo_id) AS max_user_id
   FROM `rh-ga4-491819.analytics_354198910.events_*`
-  WHERE _TABLE_SUFFIX BETWEEN FORMAT_DATE('%Y%m%d', DATE_SUB(CURRENT_DATE('Europe/London'), INTERVAL 3 DAY))
+  WHERE _TABLE_SUFFIX BETWEEN FORMAT_DATE('%Y%m%d', DATE_SUB(CURRENT_DATE('Europe/London'), INTERVAL 7 DAY))
                           AND FORMAT_DATE('%Y%m%d', DATE_SUB(CURRENT_DATE('Europe/London'), INTERVAL 1 DAY))
     AND event_name = 'BoughtTickets'
 )
@@ -1854,7 +1854,7 @@ SELECT
 -- SECTION 14b: fact_ga4_session_funnel (reloads last 3 days from finalized events_YYYYMMDD tables)
 -- =====================================================================
 DELETE FROM `rh-ga4-491819.rh_curated_Bright_Test.fact_ga4_session_funnel`
-WHERE session_date BETWEEN DATE_SUB(CURRENT_DATE('Europe/London'), INTERVAL 3 DAY)
+WHERE session_date BETWEEN DATE_SUB(CURRENT_DATE('Europe/London'), INTERVAL 7 DAY)
                        AND DATE_SUB(CURRENT_DATE('Europe/London'), INTERVAL 1 DAY);
 
 INSERT INTO `rh-ga4-491819.rh_curated_Bright_Test.fact_ga4_session_funnel`
@@ -1880,7 +1880,7 @@ WITH events_extracted AS (
     (SELECT value.string_value FROM UNNEST(event_params) WHERE key = 'source') AS param_source,
     (SELECT value.string_value FROM UNNEST(event_params) WHERE key = 'medium') AS param_medium
   FROM `rh-ga4-491819.analytics_354198910.events_*`
-  WHERE _TABLE_SUFFIX BETWEEN FORMAT_DATE('%Y%m%d', DATE_SUB(CURRENT_DATE('Europe/London'), INTERVAL 3 DAY))
+  WHERE _TABLE_SUFFIX BETWEEN FORMAT_DATE('%Y%m%d', DATE_SUB(CURRENT_DATE('Europe/London'), INTERVAL 7 DAY))
                           AND FORMAT_DATE('%Y%m%d', DATE_SUB(CURRENT_DATE('Europe/London'), INTERVAL 1 DAY))
     AND _TABLE_SUFFIX NOT LIKE 'intraday_%'
 ),
