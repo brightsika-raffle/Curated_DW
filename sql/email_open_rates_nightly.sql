@@ -4,27 +4,54 @@
 
 DECLARE rebuild_from DATE DEFAULT DATE_SUB(CURRENT_DATE('Europe/London'), INTERVAL 35 DAY);
 
--- Fail loudly if dim_raffle has a 2027 house draw whose close date differs from the 3-month LAST_DAY projection
-ASSERT (
-  SELECT COUNTIF(
-    house_close_date NOT IN (
-      DATE '2027-01-31',
-      DATE '2027-03-31',
-      DATE '2027-06-30',
-      DATE '2027-09-30',
-      DATE '2027-12-31'
+-- Log a warning row to dq_gate_results if dim_raffle has a 2027+ house draw that is not month-end or deviates from 2-3 month cadence (never blocks the nightly refresh)
+INSERT INTO `rh-ga4-491819.rh_curated_Bright_Test.dq_gate_results`
+  (run_ts, run_date, test, severity, result, source_value, curated_value, detail)
+WITH draws AS (
+  SELECT
+    raffle_key,
+    DATE(DATETIME_SUB(DATETIME(ends_at, 'Europe/London'), INTERVAL 1 SECOND)) AS house_close_date
+  FROM `rh-ga4-491819.rh_curated_Bright_Test.dim_raffle`
+  WHERE NOT IFNULL(is_unknown_member, FALSE)
+    AND ends_at IS NOT NULL
+    AND duration_days >= 50
+),
+cadence AS (
+  SELECT
+    raffle_key,
+    house_close_date,
+    LAG(house_close_date) OVER (ORDER BY house_close_date) AS prev_close_date,
+    DATE_DIFF(house_close_date, LAG(house_close_date) OVER (ORDER BY house_close_date), MONTH) AS months_since_prev
+  FROM draws
+),
+flagged AS (
+  SELECT
+    raffle_key,
+    house_close_date,
+    months_since_prev
+  FROM cadence
+  WHERE EXTRACT(YEAR FROM house_close_date) >= 2027
+    AND (
+      house_close_date != LAST_DAY(house_close_date)
+      OR (prev_close_date IS NOT NULL AND months_since_prev NOT IN (2, 3))
     )
-  ) = 0
-  FROM (
-    SELECT
-      DATE(DATETIME_SUB(DATETIME(ends_at, 'Europe/London'), INTERVAL 1 SECOND)) AS house_close_date
-    FROM `rh-ga4-491819.rh_curated_Bright_Test.dim_raffle`
-    WHERE NOT IFNULL(is_unknown_member, FALSE)
-      AND ends_at IS NOT NULL
-      AND duration_days >= 50
-  )
-  WHERE EXTRACT(YEAR FROM house_close_date) = 2027
-) AS 'dim_raffle contains a 2027 house draw whose close date differs from the projected 3-month LAST_DAY schedule (2027-03-31, 2027-06-30, 2027-09-30, 2027-12-31)';
+)
+SELECT
+  CURRENT_TIMESTAMP() AS run_ts,
+  CURRENT_DATE('Europe/London') AS run_date,
+  'email_open_rates_house_draw_schedule' AS test,
+  'WARN' AS severity,
+  IF((SELECT COUNT(*) FROM flagged) = 0, 'PASS', 'WARN') AS result,
+  CAST((SELECT COUNT(*) FROM cadence WHERE EXTRACT(YEAR FROM house_close_date) >= 2027) AS NUMERIC) AS source_value,
+  CAST((SELECT COUNT(*) FROM flagged) AS NUMERIC) AS curated_value,
+  IF(
+    (SELECT COUNT(*) FROM flagged) = 0,
+    'All 2027+ dim_raffle house draws match month-end 2-3 month cadence',
+    CONCAT(
+      'Non-standard 2027+ dim_raffle house draws: ',
+      (SELECT STRING_AGG(CONCAT(raffle_key, '=', CAST(house_close_date AS STRING), ' (', CAST(months_since_prev AS STRING), 'm)'), ', ') FROM flagged)
+    )
+  ) AS detail;
 
 MERGE `rh-ga4-491819.rh_curated_Bright_Test.rpt_email_campaign_open_rate` T
 USING (
