@@ -364,7 +364,11 @@ def create_asof_view(bq_mgr: BQClientManager, dry_run: bool = False) -> None:
     LEFT JOIN `{PROJECT_ID}.{RAW_DATASET}.klaviyo_segments` s
       ON m.segment_id = s.segment_id
     LEFT JOIN `{PROJECT_ID}.{CURATED_DATASET}.dim_klaviyo_profile` p
-      ON m.profile_id = p.profile_id;
+      ON m.profile_id = p.profile_id
+    QUALIFY ROW_NUMBER() OVER (
+      PARTITION BY m.segment_id, m.profile_id, m.valid_from
+      ORDER BY m.loaded_at DESC, m.snapshot_id DESC
+    ) = 1;
     """
     cfg = bigquery.QueryJobConfig(dry_run=dry_run, labels=JOB_LABELS)
     job = bq.query(view_sql, job_config=cfg)

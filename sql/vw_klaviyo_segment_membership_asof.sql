@@ -22,4 +22,8 @@ FROM `rh-ga4-491819.rh_raw_Bright_Test.klaviyo_segment_membership` m
 LEFT JOIN `rh-ga4-491819.rh_raw_Bright_Test.klaviyo_segments` s
   ON m.segment_id = s.segment_id
 LEFT JOIN `rh-ga4-491819.rh_curated_Bright_Test.dim_klaviyo_profile` p
-  ON m.profile_id = p.profile_id;
+  ON m.profile_id = p.profile_id
+QUALIFY ROW_NUMBER() OVER (
+  PARTITION BY m.segment_id, m.profile_id, m.valid_from
+  ORDER BY m.loaded_at DESC, m.snapshot_id DESC
+) = 1;
