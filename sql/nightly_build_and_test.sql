@@ -1753,6 +1753,8 @@ fb_page_weekly AS (
     ARRAY_AGG(followers IGNORE NULLS ORDER BY date DESC LIMIT 1)[SAFE_OFFSET(0)] AS followers_end,
     SUM(follower_change) AS follower_change,
     SUM(reach) AS reach,
+    SUM(organic_reach) AS organic_reach,
+    SUM(paid_reach) AS paid_reach,
     SUM(engagements) AS total_engagements,
     ROUND(SAFE_DIVIDE(CAST(SUM(engagements) AS NUMERIC), CAST(SUM(reach) AS NUMERIC)), 6) AS engagement_rate
   FROM `rh-ga4-491819.rh_raw_Bright_Test.social_fb_page_daily`
@@ -1841,6 +1843,8 @@ platform_rollup AS (
     fb.followers_end,
     fb.follower_change,
     fb.reach,
+    fb.organic_reach,
+    fb.paid_reach,
     fb.total_engagements,
     fb.engagement_rate,
     IF(fb.week_commencing IS NOT NULL, COALESCE(fp.posts_published, 0), CAST(NULL AS INT64)) AS posts_published,
@@ -1872,6 +1876,8 @@ total_rollup AS (
     SUM(followers_end) AS followers_end,
     SUM(follower_change) AS follower_change,
     SUM(reach) AS reach,
+    SUM(organic_reach) AS organic_reach,
+    SUM(paid_reach) AS paid_reach,
     SUM(total_engagements) AS total_engagements,
     ROUND(SAFE_DIVIDE(CAST(SUM(total_engagements) AS NUMERIC), CAST(SUM(reach) AS NUMERIC)), 6) AS engagement_rate,
     SUM(posts_published) AS posts_published,
