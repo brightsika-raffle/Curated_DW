@@ -194,7 +194,11 @@ def ensure_tables(gcp_token: str):
               daily_unfollows INT64,
               follower_change INT64,
               reach INT64,
+              organic_reach INT64,
+              paid_reach INT64,
               impressions INT64,
+              organic_impressions INT64,
+              paid_impressions INT64,
               page_views INT64,
               engagements INT64,
               video_views INT64,
@@ -204,6 +208,20 @@ def ensure_tables(gcp_token: str):
             PARTITION BY date
             CLUSTER BY page_id
             OPTIONS (description = "Daily Facebook Page organic insights from Meta Graph API v26.0.")
+            """,
+        ),
+        (
+            "ALTER social_fb_page_daily add organic/paid columns",
+            f"""
+            ALTER TABLE `{PROJECT}.{RAW_DATASET}.social_fb_page_daily`
+              ADD COLUMN IF NOT EXISTS organic_reach INT64
+                OPTIONS (description = "Estimated daily organic reach: reach * organic_impressions / (organic_impressions + paid_impressions), since v26 page_total_media_view_unique ignores breakdown=is_from_ads."),
+              ADD COLUMN IF NOT EXISTS paid_reach INT64
+                OPTIONS (description = "Estimated daily paid reach: reach - organic_reach."),
+              ADD COLUMN IF NOT EXISTS organic_impressions INT64
+                OPTIONS (description = "Daily organic page views from Meta Graph API v26.0 page_media_view (breakdown=is_from_ads, is_from_ads=0)."),
+              ADD COLUMN IF NOT EXISTS paid_impressions INT64
+                OPTIONS (description = "Daily paid page views from Meta Graph API v26.0 page_media_view (breakdown=is_from_ads, is_from_ads=1).")
             """,
         ),
         (
@@ -347,6 +365,34 @@ def fetch_page_daily(
                 val = pt.get("value")
                 if isinstance(val, (int, float)):
                     row[mname] = int(val)
+        # Fetch organic vs paid breakdown via page_media_view (breakdown=is_from_ads)
+        split_series = fetch_insights_resilient(
+            f"{PAGE_ID}/insights",
+            page_token,
+            ["page_media_view"],
+            {"period": "day", "breakdown": "is_from_ads", "since": since_str, "until": until_str},
+            refused_metrics,
+        )
+        for series in split_series:
+            if series.get("period") and series.get("period") != "day":
+                continue
+            for pt in series.get("values", []):
+                end_time = pt.get("end_time", "")
+                if not end_time:
+                    continue
+                dt = datetime.datetime.fromisoformat(end_time.replace("+0000", "+00:00"))
+                metric_date = (dt - datetime.timedelta(days=1)).date()
+                if metric_date < start_date or metric_date > end_date:
+                    continue
+                dkey = metric_date.isoformat()
+                row = by_date.setdefault(dkey, {"date": dkey, "page_id": PAGE_ID})
+                val = pt.get("value")
+                is_ads = str(pt.get("is_from_ads", ""))
+                if isinstance(val, (int, float)):
+                    if is_ads == "0":
+                        row["organic_impressions"] = int(val)
+                    elif is_ads == "1":
+                        row["paid_impressions"] = int(val)
         chunk_start = chunk_end + datetime.timedelta(days=1)
 
     rows = []
@@ -355,6 +401,24 @@ def fetch_page_daily(
         df = r.get("page_daily_follows_unique")
         du = r.get("page_daily_unfollows_unique")
         fchg = (df - du) if (df is not None and du is not None) else None
+        reach = r.get("page_total_media_view_unique")
+        impr = r.get("page_media_view")
+        org_impr = r.get("organic_impressions")
+        paid_impr = r.get("paid_impressions")
+        # If one bucket is absent on a day where page_media_view exists, default missing bucket to 0
+        if org_impr is not None or paid_impr is not None:
+            org_impr = org_impr or 0
+            paid_impr = paid_impr or 0
+        org_reach = None
+        paid_reach = None
+        if reach is not None and org_impr is not None and paid_impr is not None:
+            denom = org_impr + paid_impr
+            if denom > 0:
+                org_reach = int(round(reach * (org_impr / denom)))
+                paid_reach = reach - org_reach
+            else:
+                org_reach = 0
+                paid_reach = 0
         rows.append(
             {
                 "date": dkey,
@@ -363,8 +427,12 @@ def fetch_page_daily(
                 "daily_follows": df,
                 "daily_unfollows": du,
                 "follower_change": fchg,
-                "reach": r.get("page_total_media_view_unique"),
-                "impressions": r.get("page_media_view"),
+                "reach": reach,
+                "organic_reach": org_reach,
+                "paid_reach": paid_reach,
+                "impressions": impr,
+                "organic_impressions": org_impr,
+                "paid_impressions": paid_impr,
                 "page_views": r.get("page_views_total"),
                 "engagements": r.get("page_post_engagements"),
                 "video_views": r.get("page_video_views"),
@@ -375,14 +443,14 @@ def fetch_page_daily(
 
 
 def fetch_posts(page_token: str, start_date: datetime.date, end_date: datetime.date) -> list[dict]:
-    # Paginate /posts using Unix timestamps for [start_date 00:00 UK, end_date+1 00:00 UK]
+    # Paginate /published_posts (Page-authored, published posts & reels) using Unix timestamps for [start_date 00:00 UK, end_date+1 00:00 UK]
     since_ts = uk_midnight_to_utc_ts(start_date)
     end_next = end_date + datetime.timedelta(days=1)
     until_ts = uk_midnight_to_utc_ts(end_next)
 
     posts = []
     res = graph_get(
-        f"{PAGE_ID}/posts",
+        f"{PAGE_ID}/published_posts",
         page_token,
         {
             "fields": "id,created_time,permalink_url,message,status_type,shares",
@@ -503,7 +571,11 @@ def merge_page_daily(gcp_token: str, rows: list[dict]):
             f"{sql_literal(r['daily_unfollows'], 'INT64')} AS daily_unfollows, "
             f"{sql_literal(r['follower_change'], 'INT64')} AS follower_change, "
             f"{sql_literal(r['reach'], 'INT64')} AS reach, "
+            f"{sql_literal(r['organic_reach'], 'INT64')} AS organic_reach, "
+            f"{sql_literal(r['paid_reach'], 'INT64')} AS paid_reach, "
             f"{sql_literal(r['impressions'], 'INT64')} AS impressions, "
+            f"{sql_literal(r['organic_impressions'], 'INT64')} AS organic_impressions, "
+            f"{sql_literal(r['paid_impressions'], 'INT64')} AS paid_impressions, "
             f"{sql_literal(r['page_views'], 'INT64')} AS page_views, "
             f"{sql_literal(r['engagements'], 'INT64')} AS engagements, "
             f"{sql_literal(r['video_views'], 'INT64')} AS video_views, "
@@ -519,7 +591,11 @@ def merge_page_daily(gcp_token: str, rows: list[dict]):
       daily_unfollows = S.daily_unfollows,
       follower_change = S.follower_change,
       reach = S.reach,
+      organic_reach = S.organic_reach,
+      paid_reach = S.paid_reach,
       impressions = S.impressions,
+      organic_impressions = S.organic_impressions,
+      paid_impressions = S.paid_impressions,
       page_views = S.page_views,
       engagements = S.engagements,
       video_views = S.video_views,
@@ -527,10 +603,12 @@ def merge_page_daily(gcp_token: str, rows: list[dict]):
       loaded_at = CURRENT_TIMESTAMP()
     WHEN NOT MATCHED THEN INSERT (
       date, page_id, followers, daily_follows, daily_unfollows, follower_change,
-      reach, impressions, page_views, engagements, video_views, video_views_organic, loaded_at
+      reach, organic_reach, paid_reach, impressions, organic_impressions, paid_impressions,
+      page_views, engagements, video_views, video_views_organic, loaded_at
     ) VALUES (
       S.date, S.page_id, S.followers, S.daily_follows, S.daily_unfollows, S.follower_change,
-      S.reach, S.impressions, S.page_views, S.engagements, S.video_views, S.video_views_organic, CURRENT_TIMESTAMP()
+      S.reach, S.organic_reach, S.paid_reach, S.impressions, S.organic_impressions, S.paid_impressions,
+      S.page_views, S.engagements, S.video_views, S.video_views_organic, CURRENT_TIMESTAMP()
     )
     """
     bq_run_checked(gcp_token, f"MERGE social_fb_page_daily ({len(rows)} rows)", sql)
