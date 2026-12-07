@@ -107,7 +107,7 @@ def get_meta_token(gcp_token: str) -> str:
     return tok
 
 
-def graph_get(path: str, token: str, params: dict | None = None, max_retries: int = 5) -> dict:
+def graph_get(path: str, token: str, params: dict | None = None, max_retries: int = 3, timeout: int = 30) -> dict:
     p = dict(params or {})
     p["access_token"] = token
     if path.startswith("https://"):
@@ -115,10 +115,11 @@ def graph_get(path: str, token: str, params: dict | None = None, max_retries: in
     else:
         url = f"https://graph.facebook.com/{GRAPH_API_VERSION}/{path.lstrip('/')}?{urllib.parse.urlencode(p)}"
 
-    for attempt in range(max_retries):
+    last_err = None
+    for attempt in range(max_retries + 1):
         req = urllib.request.Request(url, headers={"User-Agent": "RH-Organic-Loader/1.0"})
         try:
-            with urllib.request.urlopen(req) as resp:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
                 return json.loads(resp.read().decode("utf-8"))
         except urllib.error.HTTPError as e:
             body = mask_token(e.read().decode("utf-8", errors="replace"))
@@ -128,12 +129,23 @@ def graph_get(path: str, token: str, params: dict | None = None, max_retries: in
             except Exception:
                 pass
             if err_code in (4, 17, 32, 613) or e.code == 429:
-                wait_s = 15 * (2 ** attempt)
-                print(f"Rate limit (code={err_code}), sleeping {wait_s}s...")
+                last_err = RuntimeError(f"Rate limit (code={err_code}, HTTP {e.code}): {body}")
+                if attempt < max_retries:
+                    wait_s = 15 * (2 ** attempt)
+                    print(f"  Rate limit (code={err_code}), retry {attempt + 1}/{max_retries} after {wait_s}s...")
+                    time.sleep(wait_s)
+                    continue
+                raise last_err
+            raise RuntimeError(f"Graph API HTTP {e.code} (code={err_code}): {body}")
+        except (urllib.error.URLError, TimeoutError, OSError) as e:
+            last_err = RuntimeError(f"Network/timeout error: {mask_token(str(e))}")
+            if attempt < max_retries:
+                wait_s = 10 * (2 ** attempt)
+                print(f"  Timeout/network error, retry {attempt + 1}/{max_retries} after {wait_s}s...")
                 time.sleep(wait_s)
                 continue
-            raise RuntimeError(f"Graph API HTTP {e.code}: {body}")
-    raise RuntimeError("Graph API failed after retries")
+            raise last_err
+    raise last_err or RuntimeError("Graph API failed after retries")
 
 
 def bq_query(gcp_token: str, sql: str, dry_run: bool = False, query_params: list | None = None) -> dict:
@@ -262,26 +274,65 @@ def get_page_token(system_token: str) -> str:
     raise RuntimeError(f"Page {PAGE_ID} not found in /me/accounts")
 
 
-def fetch_page_daily(page_token: str, start_date: datetime.date, end_date: datetime.date) -> list[dict]:
+def fetch_insights_resilient(
+    path: str,
+    page_token: str,
+    metrics: list[str],
+    extra_params: dict,
+    refused_metrics: set[str],
+) -> list[dict]:
+    active = [m for m in metrics if m not in refused_metrics]
+    if not active:
+        return []
+    params = dict(extra_params)
+    params["metric"] = ",".join(active)
+    try:
+        return graph_get(path, page_token, params).get("data", [])
+    except RuntimeError as e:
+        if "code=100" not in str(e) and "valid insights metric" not in str(e).lower():
+            raise
+        # Fall back to per-metric requests to isolate and skip any refused/deprecated metric
+        series_all = []
+        for m in active:
+            p_one = dict(extra_params)
+            p_one["metric"] = m
+            try:
+                series_all.extend(graph_get(path, page_token, p_one).get("data", []))
+            except RuntimeError as me:
+                if "code=100" in str(me) or "valid insights metric" in str(me).lower():
+                    refused_metrics.add(m)
+                    print(f"  [metric refused/deprecated] Skipping {m}: {me}")
+                else:
+                    raise
+        return series_all
+
+
+def fetch_page_daily(
+    page_token: str,
+    start_date: datetime.date,
+    end_date: datetime.date,
+    refused_metrics: set[str] | None = None,
+) -> list[dict]:
     # Meta daily buckets use Pacific Time end_time (08:00/07:00 UTC next day).
-    # Query in 30-day chunks with a 1-day buffer on both sides, then filter exact date range.
+    # Query in <=30-day chunks with a 1-day buffer on both sides, then filter exact date range.
+    if refused_metrics is None:
+        refused_metrics = set()
     by_date: dict[str, dict] = {}
     chunk_start = start_date
     while chunk_start <= end_date:
         chunk_end = min(chunk_start + datetime.timedelta(days=29), end_date)
         since_str = (chunk_start - datetime.timedelta(days=1)).isoformat()
         until_str = (chunk_end + datetime.timedelta(days=2)).isoformat()
-        res = graph_get(
+        series_list = fetch_insights_resilient(
             f"{PAGE_ID}/insights",
             page_token,
-            {
-                "metric": ",".join(PAGE_METRICS),
-                "period": "day",
-                "since": since_str,
-                "until": until_str,
-            },
+            PAGE_METRICS,
+            {"period": "day", "since": since_str, "until": until_str},
+            refused_metrics,
         )
-        for series in res.get("data", []):
+        for series in series_list:
+            if series.get("period") and series.get("period") != "day":
+                continue
             mname = series.get("name")
             for pt in series.get("values", []):
                 end_time = pt.get("end_time", "")
@@ -367,18 +418,30 @@ def fetch_posts(page_token: str, start_date: datetime.date, end_date: datetime.d
     return posts
 
 
-def fetch_post_insights(page_token: str, posts: list[dict], snapshot_date: datetime.date) -> list[dict]:
+def fetch_post_insights(
+    page_token: str,
+    posts: list[dict],
+    snapshot_date: datetime.date,
+    refused_metrics: set[str] | None = None,
+) -> list[dict]:
+    if refused_metrics is None:
+        refused_metrics = set()
     rows = []
     snap_str = snapshot_date.isoformat()
     for p in posts:
         pid = p["post_id"]
-        res = graph_get(
+        series_list = fetch_insights_resilient(
             f"{pid}/insights",
             page_token,
-            {"metric": ",".join(POST_METRICS)},
+            POST_METRICS,
+            {"period": "lifetime"},
+            refused_metrics,
         )
         mvals = {}
-        for series in res.get("data", []):
+        for series in series_list:
+            # Guard against Graph API returning both period='lifetime' and period='day'
+            if series.get("period") and series.get("period") != "lifetime":
+                continue
             vals = series.get("values", [])
             if vals:
                 mvals[series["name"]] = vals[0].get("value")
@@ -564,6 +627,16 @@ def log_ingest(gcp_token: str, start_date: datetime.date, end_date: datetime.dat
     bq_run_checked(gcp_token, "INSERT social_ingest_log", sql)
 
 
+def iter_weeks(start_date: datetime.date, end_date: datetime.date):
+    cur = start_date
+    while cur <= end_date:
+        # Align to Sunday end-of-week (Monday=0 .. Sunday=6)
+        days_to_sun = 6 - cur.weekday()
+        wk_end = min(cur + datetime.timedelta(days=days_to_sun), end_date)
+        yield cur, wk_end
+        cur = wk_end + datetime.timedelta(days=1)
+
+
 def main():
     uk_today = to_uk_date(datetime.datetime.now(timezone.utc))
     default_end = uk_today - datetime.timedelta(days=1)
@@ -577,40 +650,53 @@ def main():
     end_date = datetime.date.fromisoformat(args.end_date)
     t0 = time.time()
 
-    print(f"Facebook Organic Loader: {start_date} to {end_date} (UK complete day)")
+    print(f"Facebook Organic Loader (weekly chunks): {start_date} to {end_date} (UK complete day)")
     gcp_token = get_gcp_access_token()
     ensure_tables(gcp_token)
 
-    try:
-        sys_token = get_meta_token(gcp_token)
-        page_token = get_page_token(sys_token)
+    sys_token = get_meta_token(gcp_token)
+    page_token = get_page_token(sys_token)
 
-        print("Fetching Facebook Page daily insights...")
-        page_rows = fetch_page_daily(page_token, start_date, end_date)
-        print(f"  Fetched {len(page_rows)} daily rows ({page_rows[0]['date'] if page_rows else None} to {page_rows[-1]['date'] if page_rows else None})")
+    refused_metrics: set[str] = set()
+    skipped_weeks: list[tuple[str, str]] = []
+    tot_page = 0
+    tot_posts = 0
+    tot_ins = 0
 
-        print("Fetching Facebook Page posts...")
-        post_rows = fetch_posts(page_token, start_date, end_date)
-        print(f"  Fetched {len(post_rows)} posts")
-
-        print("Fetching Facebook Post insights...")
-        post_ins_rows = fetch_post_insights(page_token, post_rows, end_date)
-        print(f"  Fetched {len(post_ins_rows)} post insight rows (snapshot_date={end_date})")
-
-        merge_page_daily(gcp_token, page_rows)
-        merge_posts(gcp_token, post_rows)
-        merge_post_insights(gcp_token, post_ins_rows)
-        log_ingest(gcp_token, start_date, end_date, len(page_rows), len(post_rows), len(post_ins_rows), "SUCCESS")
-
-        elapsed = time.time() - t0
-        print(f"Done in {elapsed:.1f}s: page_daily={len(page_rows)}, posts={len(post_rows)}, post_insights={len(post_ins_rows)}")
-    except Exception as e:
-        safe_err = mask_token(str(e))
+    for wk_start, wk_end in iter_weeks(start_date, end_date):
         try:
-            log_ingest(gcp_token, start_date, end_date, 0, 0, 0, "FAILED", safe_err)
-        except Exception:
-            pass
-        raise RuntimeError(safe_err)
+            page_rows = fetch_page_daily(page_token, wk_start, wk_end, refused_metrics)
+            post_rows = fetch_posts(page_token, wk_start, wk_end)
+            post_ins_rows = fetch_post_insights(page_token, post_rows, end_date, refused_metrics)
+
+            merge_page_daily(gcp_token, page_rows)
+            merge_posts(gcp_token, post_rows)
+            merge_post_insights(gcp_token, post_ins_rows)
+
+            tot_page += len(page_rows)
+            tot_posts += len(post_rows)
+            tot_ins += len(post_ins_rows)
+            n_total = len(page_rows) + len(post_rows) + len(post_ins_rows)
+            print(
+                f"week {wk_start.isoformat()} done, {n_total} rows "
+                f"(page_daily={len(page_rows)}, posts={len(post_rows)}, post_insights={len(post_ins_rows)})",
+                flush=True,
+            )
+        except Exception as e:
+            safe_err = mask_token(str(e))
+            skipped_weeks.append((wk_start.isoformat(), safe_err))
+            print(f"week {wk_start.isoformat()} SKIPPED: {safe_err}", flush=True)
+            continue
+
+    status = "SUCCESS" if not skipped_weeks else "PARTIAL"
+    err_summary = "; ".join(f"{w}: {err}" for w, err in skipped_weeks)
+    log_ingest(gcp_token, start_date, end_date, tot_page, tot_posts, tot_ins, status, err_summary)
+
+    elapsed = time.time() - t0
+    print(
+        f"Done in {elapsed:.1f}s ({status}): page_daily={tot_page}, posts={tot_posts}, "
+        f"post_insights={tot_ins}, skipped_weeks={len(skipped_weeks)}, refused_metrics={sorted(refused_metrics)}"
+    )
 
 
 if __name__ == "__main__":
