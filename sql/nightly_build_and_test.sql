@@ -1745,23 +1745,81 @@ WITH max_site_date AS (
   SELECT MAX(date) AS site_data_to
   FROM `rh-ga4-491819.rh_curated_Bright_Test.vw_organic_social_sessions_daily`
 ),
-platform_rollup AS (
+fb_page_weekly AS (
+  SELECT
+    DATE_TRUNC(date, WEEK(MONDAY)) AS week_commencing,
+    'Facebook' AS platform,
+    ARRAY_AGG(followers IGNORE NULLS ORDER BY date ASC LIMIT 1)[SAFE_OFFSET(0)] AS followers_start,
+    ARRAY_AGG(followers IGNORE NULLS ORDER BY date DESC LIMIT 1)[SAFE_OFFSET(0)] AS followers_end,
+    SUM(follower_change) AS follower_change,
+    SUM(reach) AS reach,
+    SUM(engagements) AS total_engagements,
+    ROUND(SAFE_DIVIDE(CAST(SUM(engagements) AS NUMERIC), CAST(SUM(reach) AS NUMERIC)), 6) AS engagement_rate
+  FROM `rh-ga4-491819.rh_raw_Bright_Test.social_fb_page_daily`
+  GROUP BY 1, 2
+),
+fb_post_latest AS (
+  SELECT
+    p.post_id,
+    DATE_TRUNC(p.created_date, WEEK(MONDAY)) AS week_commencing,
+    'Facebook' AS platform,
+    p.post_type,
+    COALESCE(i.reach, 0) AS reach,
+    COALESCE(i.engagements, 0) AS engagements,
+    SAFE_DIVIDE(CAST(COALESCE(i.engagements, 0) AS FLOAT64), NULLIF(CAST(COALESCE(i.reach, 0) AS FLOAT64), 0)) AS post_er
+  FROM `rh-ga4-491819.rh_raw_Bright_Test.social_fb_posts` p
+  LEFT JOIN (
+    SELECT * EXCEPT(rn)
+    FROM (
+      SELECT *, ROW_NUMBER() OVER (PARTITION BY post_id ORDER BY snapshot_date DESC, loaded_at DESC) AS rn
+      FROM `rh-ga4-491819.rh_raw_Bright_Test.social_fb_post_insights_daily`
+    )
+    WHERE rn = 1
+  ) i
+    ON p.post_id = i.post_id
+),
+fb_post_type_counts AS (
+  SELECT
+    week_commencing,
+    platform,
+    STRING_AGG(CONCAT(post_type, ': ', CAST(cnt AS STRING)), ', ' ORDER BY cnt DESC, post_type) AS posts_by_type
+  FROM (
+    SELECT week_commencing, platform, post_type, COUNT(*) AS cnt
+    FROM fb_post_latest
+    GROUP BY 1, 2, 3
+  )
+  GROUP BY 1, 2
+),
+fb_post_medians AS (
+  SELECT DISTINCT
+    week_commencing,
+    platform,
+    PERCENTILE_CONT(CAST(reach AS FLOAT64), 0.5) OVER (PARTITION BY week_commencing, platform) AS median_reach,
+    PERCENTILE_CONT(post_er, 0.5) OVER (PARTITION BY week_commencing, platform) AS median_er
+  FROM fb_post_latest
+),
+fb_post_weekly AS (
+  SELECT
+    pl.week_commencing,
+    pl.platform,
+    COUNT(*) AS posts_published,
+    ANY_VALUE(tc.posts_by_type) AS posts_by_type,
+    ROUND(CAST(AVG(pl.reach) AS NUMERIC), 2) AS mean_reach_per_post,
+    ROUND(CAST(ANY_VALUE(pm.median_reach) AS NUMERIC), 2) AS median_reach_per_post,
+    ROUND(CAST(AVG(pl.post_er) AS NUMERIC), 6) AS mean_engagement_rate_per_post,
+    ROUND(CAST(ANY_VALUE(pm.median_er) AS NUMERIC), 6) AS median_engagement_rate_per_post,
+    COALESCE(LOGICAL_OR(pm.median_er > 0 AND pl.post_er > 3 * pm.median_er), FALSE) AS has_outlier_post
+  FROM fb_post_latest pl
+  LEFT JOIN fb_post_type_counts tc
+    ON pl.week_commencing = tc.week_commencing AND pl.platform = tc.platform
+  LEFT JOIN fb_post_medians pm
+    ON pl.week_commencing = pm.week_commencing AND pl.platform = pm.platform
+  GROUP BY 1, 2
+),
+site_weekly AS (
   SELECT
     DATE_TRUNC(s.date, WEEK(MONDAY)) AS week_commencing,
     s.platform,
-    CAST(NULL AS INT64) AS followers_start,
-    CAST(NULL AS INT64) AS followers_end,
-    CAST(NULL AS INT64) AS follower_change,
-    CAST(NULL AS INT64) AS reach,
-    CAST(NULL AS INT64) AS total_engagements,
-    CAST(NULL AS NUMERIC) AS engagement_rate,
-    CAST(NULL AS INT64) AS posts_published,
-    CAST(NULL AS STRING) AS posts_by_type,
-    CAST(NULL AS NUMERIC) AS mean_reach_per_post,
-    CAST(NULL AS NUMERIC) AS median_reach_per_post,
-    CAST(NULL AS NUMERIC) AS mean_engagement_rate_per_post,
-    CAST(NULL AS NUMERIC) AS median_engagement_rate_per_post,
-    CAST(NULL AS BOOL) AS has_outlier_post,
     SUM(CASE WHEN s.traffic_category = 'clearly_organic' THEN s.sessions ELSE 0 END) AS site_sessions,
     SUM(CASE WHEN s.traffic_category = 'clearly_organic' THEN s.purchases ELSE 0 END) AS site_purchases,
     ROUND(SUM(CASE WHEN s.traffic_category = 'clearly_organic' THEN s.revenue ELSE 0 END), 2) AS site_revenue,
@@ -1775,23 +1833,54 @@ platform_rollup AS (
   WHERE DATE_ADD(DATE_TRUNC(s.date, WEEK(MONDAY)), INTERVAL 6 DAY) <= m.site_data_to
   GROUP BY 1, 2
 ),
+platform_rollup AS (
+  SELECT
+    sw.week_commencing,
+    sw.platform,
+    fb.followers_start,
+    fb.followers_end,
+    fb.follower_change,
+    fb.reach,
+    fb.total_engagements,
+    fb.engagement_rate,
+    IF(fb.week_commencing IS NOT NULL, COALESCE(fp.posts_published, 0), CAST(NULL AS INT64)) AS posts_published,
+    fp.posts_by_type,
+    fp.mean_reach_per_post,
+    fp.median_reach_per_post,
+    fp.mean_engagement_rate_per_post,
+    fp.median_engagement_rate_per_post,
+    IF(fb.week_commencing IS NOT NULL, COALESCE(fp.has_outlier_post, FALSE), CAST(NULL AS BOOL)) AS has_outlier_post,
+    sw.site_sessions,
+    sw.site_purchases,
+    sw.site_revenue,
+    sw.site_new_customers,
+    sw.site_sessions_unclear,
+    sw.site_purchases_unclear,
+    sw.site_revenue_unclear,
+    sw.site_new_customers_unclear
+  FROM site_weekly sw
+  LEFT JOIN fb_page_weekly fb
+    ON sw.week_commencing = fb.week_commencing AND sw.platform = fb.platform
+  LEFT JOIN fb_post_weekly fp
+    ON sw.week_commencing = fp.week_commencing AND sw.platform = fp.platform
+),
 total_rollup AS (
   SELECT
     week_commencing,
     'Total' AS platform,
-    CAST(NULL AS INT64) AS followers_start,
-    CAST(NULL AS INT64) AS followers_end,
-    CAST(NULL AS INT64) AS follower_change,
-    CAST(NULL AS INT64) AS reach,
-    CAST(NULL AS INT64) AS total_engagements,
-    CAST(NULL AS NUMERIC) AS engagement_rate,
-    CAST(NULL AS INT64) AS posts_published,
-    CAST(NULL AS STRING) AS posts_by_type,
-    CAST(NULL AS NUMERIC) AS mean_reach_per_post,
-    CAST(NULL AS NUMERIC) AS median_reach_per_post,
-    CAST(NULL AS NUMERIC) AS mean_engagement_rate_per_post,
-    CAST(NULL AS NUMERIC) AS median_engagement_rate_per_post,
-    CAST(NULL AS BOOL) AS has_outlier_post,
+    SUM(followers_start) AS followers_start,
+    SUM(followers_end) AS followers_end,
+    SUM(follower_change) AS follower_change,
+    SUM(reach) AS reach,
+    SUM(total_engagements) AS total_engagements,
+    ROUND(SAFE_DIVIDE(CAST(SUM(total_engagements) AS NUMERIC), CAST(SUM(reach) AS NUMERIC)), 6) AS engagement_rate,
+    SUM(posts_published) AS posts_published,
+    ANY_VALUE(posts_by_type) AS posts_by_type,
+    ANY_VALUE(mean_reach_per_post) AS mean_reach_per_post,
+    ANY_VALUE(median_reach_per_post) AS median_reach_per_post,
+    ANY_VALUE(mean_engagement_rate_per_post) AS mean_engagement_rate_per_post,
+    ANY_VALUE(median_engagement_rate_per_post) AS median_engagement_rate_per_post,
+    LOGICAL_OR(has_outlier_post) AS has_outlier_post,
     SUM(site_sessions) AS site_sessions,
     SUM(site_purchases) AS site_purchases,
     ROUND(SUM(site_revenue), 2) AS site_revenue,
@@ -1818,22 +1907,81 @@ SELECT
 FROM unioned u;
 
 CREATE OR REPLACE TABLE `rh-ga4-491819.rh_curated_Bright_Test.rpt_organic_social_top_posts`
-(
-  week_commencing DATE,
-  platform STRING,
-  post_rank INT64,
-  post_id STRING,
-  permalink STRING,
-  post_type STRING,
-  reach INT64,
-  engagement INT64,
-  engagement_rate NUMERIC
+OPTIONS (description = "Top 5 posts per complete week ranked by engagement rate from organic social platforms (Facebook connected; Instagram pending).")
+AS
+WITH latest_complete_week AS (
+  SELECT MAX(week_commencing) AS max_week
+  FROM `rh-ga4-491819.rh_curated_Bright_Test.rpt_organic_social_weekly`
+),
+fb_post_latest AS (
+  SELECT
+    DATE_TRUNC(p.created_date, WEEK(MONDAY)) AS week_commencing,
+    'Facebook' AS platform,
+    p.post_id,
+    p.permalink,
+    p.post_type,
+    COALESCE(i.reach, 0) AS reach,
+    COALESCE(i.engagements, 0) AS engagement,
+    ROUND(SAFE_DIVIDE(CAST(COALESCE(i.engagements, 0) AS NUMERIC), NULLIF(CAST(COALESCE(i.reach, 0) AS NUMERIC), 0)), 6) AS engagement_rate
+  FROM `rh-ga4-491819.rh_raw_Bright_Test.social_fb_posts` p
+  CROSS JOIN latest_complete_week lw
+  LEFT JOIN (
+    SELECT * EXCEPT(rn)
+    FROM (
+      SELECT *, ROW_NUMBER() OVER (PARTITION BY post_id ORDER BY snapshot_date DESC, loaded_at DESC) AS rn
+      FROM `rh-ga4-491819.rh_raw_Bright_Test.social_fb_post_insights_daily`
+    )
+    WHERE rn = 1
+  ) i
+    ON p.post_id = i.post_id
+  WHERE DATE_TRUNC(p.created_date, WEEK(MONDAY)) <= lw.max_week
+),
+ranked AS (
+  SELECT
+    week_commencing,
+    platform,
+    ROW_NUMBER() OVER (
+      PARTITION BY week_commencing, platform
+      ORDER BY engagement_rate DESC NULLS LAST, engagement DESC, reach DESC, post_id
+    ) AS post_rank,
+    post_id,
+    permalink,
+    post_type,
+    reach,
+    engagement,
+    engagement_rate
+  FROM fb_post_latest
 )
-OPTIONS (description = "Top 10 posts per week ranked by engagement rate from organic social platforms. Empty pending Meta Graph API connection.");
+SELECT
+  week_commencing,
+  platform,
+  post_rank,
+  post_id,
+  permalink,
+  post_type,
+  reach,
+  engagement,
+  engagement_rate
+FROM ranked
+WHERE post_rank <= 5;
 
 CREATE OR REPLACE TABLE `rh-ga4-491819.rh_curated_Bright_Test.rpt_organic_social_status`
 OPTIONS (description = "One-row status table for organic social reporting page showing sync and break dates.")
 AS
+WITH fb_meta AS (
+  SELECT MAX(date) AS fb_data_to
+  FROM `rh-ga4-491819.rh_raw_Bright_Test.social_fb_page_daily`
+),
+latest_wk AS (
+  SELECT MAX(week_commencing) AS latest_week
+  FROM `rh-ga4-491819.rh_curated_Bright_Test.rpt_organic_social_weekly`
+),
+tp_check AS (
+  SELECT COUNT(*) > 0 AS has_top_posts
+  FROM `rh-ga4-491819.rh_curated_Bright_Test.rpt_organic_social_top_posts` tp
+  CROSS JOIN latest_wk lw
+  WHERE tp.week_commencing = lw.latest_week
+)
 SELECT
   CURRENT_TIMESTAMP() AS built_at,
   DATE '2026-10-19' AS tracking_changed_on,
@@ -1841,14 +1989,21 @@ SELECT
   DATE '2026-10-24' AS consent_setting_changed_on,
   DATE '2026-10-26' AS pricing_display_changed_on,
   [DATE '2026-10-19', DATE '2026-10-24', DATE '2026-10-26'] AS change_dates,
-  FALSE AS meta_connected,
+  COALESCE(fb.fb_data_to >= DATE_SUB(CURRENT_DATE('Europe/London'), INTERVAL 3 DAY), FALSE) AS meta_connected,
   CAST(NULL AS DATE) AS ig_data_to,
-  CAST(NULL AS DATE) AS fb_data_to,
+  fb.fb_data_to AS fb_data_to,
   (SELECT MAX(date) FROM `rh-ga4-491819.rh_curated_Bright_Test.vw_organic_social_sessions_daily`) AS site_data_to,
-  FALSE AS top_posts_available,
-  'Meta Graph API feed is not connected (meta_connected = false); top posts requires Meta Page and Instagram permissions.' AS top_posts_unavailable_reason,
+  tp.has_top_posts AS top_posts_available,
+  IF(
+    tp.has_top_posts,
+    'Facebook connected; Instagram not yet assigned to system user.',
+    'Meta Graph API feed has no top posts for latest complete week.'
+  ) AS top_posts_unavailable_reason,
   CURRENT_TIMESTAMP() AS weekly_table_built_at,
-  (SELECT MAX(week_commencing) FROM `rh-ga4-491819.rh_curated_Bright_Test.rpt_organic_social_weekly`) AS latest_week;
+  lw.latest_week AS latest_week
+FROM fb_meta fb
+CROSS JOIN latest_wk lw
+CROSS JOIN tp_check tp;
 
 -- =====================================================================
 -- SECTION 14b: fact_ga4_session_funnel (reloads last 3 days from finalized events_YYYYMMDD tables)
