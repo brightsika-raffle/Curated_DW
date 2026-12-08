@@ -297,7 +297,7 @@ def is_weekly_segment(name: str | None) -> bool:
 
 
 def ensure_additive_schema(bq_mgr: BQClientManager, dry_run: bool = False) -> None:
-    """Applies strictly additive schema changes: adds snapshot_id and creates klaviyo_snapshot_log."""
+    """Applies strictly additive schema changes for membership and definition SCD2 history."""
     bq = bq_mgr.get_client()
     ddls = [
         f"""
@@ -309,6 +309,18 @@ def ensure_additive_schema(bq_mgr: BQClientManager, dry_run: bool = False) -> No
         ADD COLUMN IF NOT EXISTS snapshot_id STRING;
         """,
         f"""
+        ALTER TABLE `{PROJECT_ID}.{RAW_DATASET}.klaviyo_segments`
+        ADD COLUMN IF NOT EXISTS valid_from DATE,
+        ADD COLUMN IF NOT EXISTS valid_to DATE,
+        ADD COLUMN IF NOT EXISTS is_current BOOLEAN;
+        """,
+        f"""
+        ALTER TABLE `{PROJECT_ID}.{RAW_DATASET}.klaviyo_lists`
+        ADD COLUMN IF NOT EXISTS valid_from DATE,
+        ADD COLUMN IF NOT EXISTS valid_to DATE,
+        ADD COLUMN IF NOT EXISTS is_current BOOLEAN;
+        """,
+        f"""
         CREATE TABLE IF NOT EXISTS `{PROJECT_ID}.{RAW_DATASET}.klaviyo_snapshot_log` (
             snapshot_id STRING NOT NULL,
             run_at TIMESTAMP NOT NULL,
@@ -318,7 +330,8 @@ def ensure_additive_schema(bq_mgr: BQClientManager, dry_run: bool = False) -> No
             joined INT64,
             `left` INT64,
             duration_s FLOAT64,
-            status STRING NOT NULL
+            status STRING NOT NULL,
+            definition_changed BOOLEAN
         )
         PARTITION BY DATE(run_at)
         CLUSTER BY snapshot_id, entity_type, segment_id
@@ -326,6 +339,10 @@ def ensure_additive_schema(bq_mgr: BQClientManager, dry_run: bool = False) -> No
             description = 'Per-segment and per-list snapshot execution log and crash-resume checkpoint for Klaviyo membership history.',
             labels = [('layer', 'raw'), ('source', 'klaviyo')]
         );
+        """,
+        f"""
+        ALTER TABLE `{PROJECT_ID}.{RAW_DATASET}.klaviyo_snapshot_log`
+        ADD COLUMN IF NOT EXISTS definition_changed BOOLEAN;
         """,
     ]
     for ddl in ddls:
@@ -337,7 +354,7 @@ def ensure_additive_schema(bq_mgr: BQClientManager, dry_run: bool = False) -> No
 
 
 def create_asof_view(bq_mgr: BQClientManager, dry_run: bool = False) -> None:
-    """Creates or replaces rh_curated_Bright_Test.vw_klaviyo_segment_membership_asof (no PII)."""
+    """Creates or replaces rh_curated_Bright_Test.vw_klaviyo_segment_membership_asof and keeps vw_klaviyo_membership_current fan-out free."""
     bq = bq_mgr.get_client()
     snapshot_col = "m.snapshot_id"
     if dry_run:
@@ -351,6 +368,14 @@ def create_asof_view(bq_mgr: BQClientManager, dry_run: bool = False) -> None:
       labels = [('layer', 'curated_view'), ('source', 'klaviyo')]
     )
     AS
+    WITH latest_segments AS (
+      SELECT segment_id, name
+      FROM `{PROJECT_ID}.{RAW_DATASET}.klaviyo_segments`
+      QUALIFY ROW_NUMBER() OVER (
+        PARTITION BY segment_id
+        ORDER BY is_current DESC, valid_from DESC, loaded_at DESC
+      ) = 1
+    )
     SELECT
       m.profile_id,
       p.customer_key,
@@ -361,7 +386,7 @@ def create_asof_view(bq_mgr: BQClientManager, dry_run: bool = False) -> None:
       m.is_current,
       {snapshot_col}
     FROM `{PROJECT_ID}.{RAW_DATASET}.klaviyo_segment_membership` m
-    LEFT JOIN `{PROJECT_ID}.{RAW_DATASET}.klaviyo_segments` s
+    LEFT JOIN latest_segments s
       ON m.segment_id = s.segment_id
     LEFT JOIN `{PROJECT_ID}.{CURATED_DATASET}.dim_klaviyo_profile` p
       ON m.profile_id = p.profile_id
@@ -370,28 +395,68 @@ def create_asof_view(bq_mgr: BQClientManager, dry_run: bool = False) -> None:
       ORDER BY m.loaded_at DESC, m.snapshot_id DESC
     ) = 1;
     """
-    cfg = bigquery.QueryJobConfig(dry_run=dry_run, labels=JOB_LABELS)
-    job = bq.query(view_sql, job_config=cfg)
-    if not dry_run:
-        job.result()
+    current_view_sql = f"""
+    CREATE OR REPLACE VIEW `{PROJECT_ID}.{CURATED_DATASET}.vw_klaviyo_membership_current`
+    OPTIONS (
+      description = 'Current Klaviyo list and segment membership per customer. Shows active stints only. No PII.',
+      labels = [('layer', 'curated_view'), ('owner', 'bright_sika')]
+    )
+    AS
+    SELECT
+      p.customer_key,
+      l.name AS list_or_segment_name,
+      'list' AS membership_type,
+      m.list_id AS list_or_segment_id,
+      m.valid_from AS since
+    FROM `{PROJECT_ID}.{RAW_DATASET}.klaviyo_list_membership` m
+    JOIN `{PROJECT_ID}.{RAW_DATASET}.klaviyo_lists` l
+      ON m.list_id = l.list_id AND l.is_current = TRUE
+    JOIN `{PROJECT_ID}.{CURATED_DATASET}.dim_klaviyo_profile` p
+      ON m.profile_id = p.profile_id
+    WHERE m.is_current = TRUE AND p.customer_key IS NOT NULL
+
+    UNION ALL
+
+    SELECT
+      p.customer_key,
+      s.name AS list_or_segment_name,
+      'segment' AS membership_type,
+      m.segment_id AS list_or_segment_id,
+      m.valid_from AS since
+    FROM `{PROJECT_ID}.{RAW_DATASET}.klaviyo_segment_membership` m
+    JOIN `{PROJECT_ID}.{RAW_DATASET}.klaviyo_segments` s
+      ON m.segment_id = s.segment_id AND s.is_current = TRUE
+    JOIN `{PROJECT_ID}.{CURATED_DATASET}.dim_klaviyo_profile` p
+      ON m.profile_id = p.profile_id
+    WHERE m.is_current = TRUE AND p.customer_key IS NOT NULL;
+    """
+    for sql in (view_sql, current_view_sql):
+        cfg = bigquery.QueryJobConfig(dry_run=dry_run, labels=JOB_LABELS)
+        job = bq.query(sql, job_config=cfg)
+        if not dry_run:
+            job.result()
     logger.info(
-        "View `%s.%s.vw_klaviyo_segment_membership_asof` %s.",
-        PROJECT_ID,
-        CURATED_DATASET,
+        "Views `vw_klaviyo_segment_membership_asof` and `vw_klaviyo_membership_current` %s.",
         "dry-run validated" if dry_run else "created/updated",
     )
 
 
-def sync_metadata(
+def sync_metadata_scd2(
     bq_mgr: BQClientManager,
     table_name: str,
     id_col: str,
     rows: list[dict[str, Any]],
     schema: list[bigquery.SchemaField],
+    run_date: datetime.date,
     dry_run: bool = False,
-) -> int:
+) -> tuple[int, set[str]]:
+    """Change-only SCD Type 2 sync for klaviyo_segments and klaviyo_lists. Never overwrites history.
+
+    Returns (bytes_loaded, def_changed_ids) where def_changed_ids contains segment_ids whose
+    `definition` changed since the last active row (empty set for lists).
+    """
     if not rows or dry_run:
-        return 0
+        return 0, set()
     bq = bq_mgr.get_client()
     table_id = f"{PROJECT_ID}.{RAW_DATASET}.{table_name}"
     temp_table_id = f"{PROJECT_ID}.{RAW_DATASET}._tmp_meta_{table_name}_{int(time.time()*1000)}"
@@ -404,25 +469,91 @@ def sync_metadata(
     load_job.result()
     bytes_loaded = load_job.output_bytes or 0
 
-    cols = [f.name for f in schema]
-    update_cols = ", ".join(f"{c} = S.{c}" for c in cols if c != id_col)
-    insert_cols = ", ".join(cols)
-    insert_vals = ", ".join(f"S.{c}" for c in cols)
-    merge_sql = f"""
-    MERGE `{table_id}` T
-    USING `{temp_table_id}` S
-    ON T.{id_col} = S.{id_col}
-    WHEN MATCHED THEN
-      UPDATE SET {update_cols}
-    WHEN NOT MATCHED THEN
-      INSERT ({insert_cols}) VALUES ({insert_vals});
-    """
+    is_segments = table_name == "klaviyo_segments"
+    if is_segments:
+        change_cond = (
+            "COALESCE(T.definition, '') != COALESCE(S.definition, '') "
+            "OR COALESCE(T.name, '') != COALESCE(S.name, '') "
+            "OR T.is_active IS DISTINCT FROM S.is_active"
+        )
+    else:
+        change_cond = (
+            "COALESCE(T.name, '') != COALESCE(S.name, '') "
+            "OR COALESCE(T.opt_in_process, '') != COALESCE(S.opt_in_process, '')"
+        )
+
+    def_changed_ids: set[str] = set()
     try:
-        bq.query(merge_sql, job_config=bigquery.QueryJobConfig(labels=JOB_LABELS)).result()
-        logger.info("Synced %d metadata rows into %s", len(rows), table_name)
+        if is_segments:
+            q_def = f"""
+            SELECT T.segment_id
+            FROM `{table_id}` T
+            JOIN `{temp_table_id}` S ON T.segment_id = S.segment_id
+            WHERE T.is_current = TRUE
+              AND COALESCE(T.definition, '') != COALESCE(S.definition, '')
+            """
+            def_changed_ids = {
+                r.segment_id
+                for r in bq.query(q_def, job_config=bigquery.QueryJobConfig(labels=JOB_LABELS)).result()
+            }
+
+        # 1. Close current rows whose tracked attributes changed or that were deleted in Klaviyo
+        close_sql = f"""
+        UPDATE `{table_id}` T
+        SET valid_to = @run_date,
+            is_current = FALSE
+        WHERE T.is_current = TRUE
+          AND (
+            NOT EXISTS (SELECT 1 FROM `{temp_table_id}` S WHERE S.{id_col} = T.{id_col})
+            OR EXISTS (
+              SELECT 1 FROM `{temp_table_id}` S
+              WHERE S.{id_col} = T.{id_col} AND ({change_cond})
+            )
+          );
+        """
+        close_job = bq.query(
+            close_sql,
+            job_config=bigquery.QueryJobConfig(
+                query_parameters=[bigquery.ScalarQueryParameter("run_date", "DATE", run_date)],
+                labels=JOB_LABELS,
+            ),
+        )
+        close_job.result()
+        closed_cnt = close_job.num_dml_affected_rows or 0
+
+        # 2. Insert new current rows for brand-new or changed entities (unchanged rows untouched)
+        cols = [f.name for f in schema]
+        insert_cols = ", ".join(cols + ["valid_from", "valid_to", "is_current"])
+        select_cols = ", ".join([f"S.{c}" for c in cols] + ["@run_date", "CAST(NULL AS DATE)", "TRUE"])
+        insert_sql = f"""
+        INSERT INTO `{table_id}` ({insert_cols})
+        SELECT {select_cols}
+        FROM `{temp_table_id}` S
+        WHERE NOT EXISTS (
+          SELECT 1 FROM `{table_id}` T
+          WHERE T.{id_col} = S.{id_col} AND T.is_current = TRUE
+        );
+        """
+        ins_job = bq.query(
+            insert_sql,
+            job_config=bigquery.QueryJobConfig(
+                query_parameters=[bigquery.ScalarQueryParameter("run_date", "DATE", run_date)],
+                labels=JOB_LABELS,
+            ),
+        )
+        ins_job.result()
+        inserted_cnt = ins_job.num_dml_affected_rows or 0
+
+        logger.info(
+            "SCD2 synced %s: closed=%d, inserted=%d, def_changed=%d",
+            table_name,
+            closed_cnt,
+            inserted_cnt,
+            len(def_changed_ids),
+        )
     finally:
         bq.delete_table(temp_table_id, not_found_ok=True)
-    return bytes_loaded
+    return bytes_loaded, def_changed_ids
 
 
 def get_completed_entities(bq_mgr: BQClientManager, snapshot_id: str, entity_type: str) -> set[str]:
@@ -466,13 +597,14 @@ def log_snapshot_entity(
     left: int,
     duration_s: float,
     status: str,
+    definition_changed: bool = False,
 ) -> None:
     bq = bq_mgr.get_client()
     sql = f"""
     INSERT INTO `{PROJECT_ID}.{RAW_DATASET}.klaviyo_snapshot_log`
-      (snapshot_id, run_at, entity_type, segment_id, members, joined, `left`, duration_s, status)
+      (snapshot_id, run_at, entity_type, segment_id, members, joined, `left`, duration_s, status, definition_changed)
     VALUES
-      (@snapshot_id, @run_at, @entity_type, @segment_id, @members, @joined, @left_cnt, @duration_s, @status)
+      (@snapshot_id, @run_at, @entity_type, @segment_id, @members, @joined, @left_cnt, @duration_s, @status, @definition_changed)
     """
     cfg = bigquery.QueryJobConfig(
         query_parameters=[
@@ -485,6 +617,7 @@ def log_snapshot_entity(
             bigquery.ScalarQueryParameter("left_cnt", "INT64", left),
             bigquery.ScalarQueryParameter("duration_s", "FLOAT64", round(duration_s, 2)),
             bigquery.ScalarQueryParameter("status", "STRING", status),
+            bigquery.ScalarQueryParameter("definition_changed", "BOOL", definition_changed),
         ],
         labels=JOB_LABELS,
     )
@@ -501,6 +634,7 @@ def commit_entity_changes(
     run_date: datetime.date,
     snapshot_id: str,
     entity_duration_s: float,
+    definition_changed: bool = False,
 ) -> dict[str, Any]:
     """Commits change-only SCD2 updates for a single segment or list and logs to klaviyo_snapshot_log."""
     t_commit = time.time()
@@ -532,7 +666,7 @@ def commit_entity_changes(
         bytes_proc = exp_job.total_bytes_processed or 0
         total_dur = entity_duration_s + (time.time() - t_commit)
         log_snapshot_entity(
-            bq_mgr, snapshot_id, now_ts, entity_type, entity_id, 0, 0, left_cnt, total_dur, "NOT_FOUND_404"
+            bq_mgr, snapshot_id, now_ts, entity_type, entity_id, 0, 0, left_cnt, total_dur, "NOT_FOUND_404", definition_changed
         )
         return {
             "status": "NOT_FOUND_404",
@@ -643,7 +777,7 @@ def commit_entity_changes(
 
     total_dur = entity_duration_s + (time.time() - t_commit)
     log_snapshot_entity(
-        bq_mgr, snapshot_id, now_ts, entity_type, entity_id, members, joined_cnt, left_cnt, total_dur, "SUCCESS"
+        bq_mgr, snapshot_id, now_ts, entity_type, entity_id, members, joined_cnt, left_cnt, total_dur, "SUCCESS", definition_changed
     )
     return {
         "status": "SUCCESS",
@@ -667,6 +801,7 @@ def process_entity_group(
     snapshot_id: str,
     workers: int,
     dry_run: bool,
+    def_changed_ids: set[str] | None = None,
 ) -> dict[str, int]:
     completed_ids = get_completed_entities(bq_mgr, snapshot_id, entity_type)
     pending_ids = [eid for eid in entity_ids if eid not in completed_ids]
@@ -717,6 +852,7 @@ def process_entity_group(
                     run_date=run_date,
                     snapshot_id=snapshot_id,
                     entity_duration_s=fetch_dur,
+                    definition_changed=(eid in (def_changed_ids or set())),
                 )
                 done += 1
                 if res["status"] == "NOT_FOUND_404":
@@ -833,8 +969,13 @@ def main() -> int:
         bigquery.SchemaField("loaded_at", "TIMESTAMP", mode="REQUIRED"),
     ]
     meta_bytes = 0
-    meta_bytes += sync_metadata(bq_mgr, "klaviyo_lists", "list_id", lists, list_schema, dry_run=args.dry_run)
-    meta_bytes += sync_metadata(bq_mgr, "klaviyo_segments", "segment_id", segments, seg_schema, dry_run=args.dry_run)
+    l_bytes, _ = sync_metadata_scd2(
+        bq_mgr, "klaviyo_lists", "list_id", lists, list_schema, run_date=run_date, dry_run=args.dry_run
+    )
+    s_bytes, def_changed_ids = sync_metadata_scd2(
+        bq_mgr, "klaviyo_segments", "segment_id", segments, seg_schema, run_date=run_date, dry_run=args.dry_run
+    )
+    meta_bytes += l_bytes + s_bytes
 
     # 3. Determine target lists & segments (union of current API + existing open spells)
     existing_list_ids = get_existing_12nov_entity_ids(bq_mgr, "klaviyo_list_membership", "list_id")
@@ -897,6 +1038,7 @@ def main() -> int:
         snapshot_id=snapshot_id,
         workers=args.workers,
         dry_run=args.dry_run,
+        def_changed_ids=def_changed_ids,
     )
 
     elapsed = time.time() - t_start

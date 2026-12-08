@@ -9,6 +9,14 @@ OPTIONS (
   labels = [('layer', 'curated_view'), ('source', 'klaviyo')]
 )
 AS
+WITH latest_segments AS (
+  SELECT segment_id, name
+  FROM `rh-ga4-491819.rh_raw_Bright_Test.klaviyo_segments`
+  QUALIFY ROW_NUMBER() OVER (
+    PARTITION BY segment_id
+    ORDER BY is_current DESC, valid_from DESC, loaded_at DESC
+  ) = 1
+)
 SELECT
   m.profile_id,
   p.customer_key,
@@ -19,7 +27,7 @@ SELECT
   m.is_current,
   m.snapshot_id
 FROM `rh-ga4-491819.rh_raw_Bright_Test.klaviyo_segment_membership` m
-LEFT JOIN `rh-ga4-491819.rh_raw_Bright_Test.klaviyo_segments` s
+LEFT JOIN latest_segments s
   ON m.segment_id = s.segment_id
 LEFT JOIN `rh-ga4-491819.rh_curated_Bright_Test.dim_klaviyo_profile` p
   ON m.profile_id = p.profile_id
